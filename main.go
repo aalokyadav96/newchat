@@ -33,6 +33,7 @@ func setupRouter() *httprouter.Router {
 	return router
 }
 
+// parseAllowedOrigins parses the ALLOWED_ORIGINS environment variable.
 func parseAllowedOrigins(env string) []string {
 	if env == "" {
 		return []string{"http://localhost:5173", "https://indium.netlify.app"}
@@ -49,38 +50,38 @@ func parseAllowedOrigins(env string) []string {
 }
 
 func main() {
-	// load .env if present
+	// Load environment variables
 	if err := godotenv.Load(); err != nil {
 		log.Println("No .env file found; using system environment")
 	}
 
-	// read port
+	// Determine port
 	port := os.Getenv("PORT")
 	if port == "" {
-		port = ":3810"
+		port = ":10000"
 	} else if port[0] != ':' {
 		port = ":" + port
 	}
 
-	// parse allowed origins
+	// Parse allowed origins
 	allowedOrigins := parseAllowedOrigins(os.Getenv("ALLOWED_ORIGINS"))
 
-	// initialize rate limiter
+	// Initialize rate limiter
 	rateLimiter := ratelim.NewRateLimiter(1, 6, 10*time.Minute, 10000)
 
-	// initialize chat hub
+	// Initialize chat hub
 	hub := newchat.NewHub()
 	go hub.Run()
 
-	// build API router and add chat routes
+	// Build API router and add chat routes
 	router := setupRouter()
 	routes.AddNewChatRoutes(router, hub, rateLimiter)
 	routes.AddStaticRoutes(router)
 
-	// Middleware chain: Logging + SecurityHeaders -> router
+	// Middleware: SecurityHeaders → Logging → router
 	innerHandler := middleware.LoggingMiddleware(middleware.SecurityHeaders(router))
 
-	// CORS must be applied outermost when using credentials
+	// Apply CORS outermost (needed for credentials)
 	corsHandler := cors.New(cors.Options{
 		AllowedOrigins:   allowedOrigins,
 		AllowedMethods:   []string{"HEAD", "GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
@@ -88,23 +89,30 @@ func main() {
 		AllowCredentials: true,
 	}).Handler(innerHandler)
 
-	// create API HTTP server
+	// Multiplexer: allow /health bypass for CORS
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "200")
+	})
+	mux.Handle("/", corsHandler)
+
+	// Configure HTTP server
 	server := &http.Server{
 		Addr:              port,
-		Handler:           corsHandler,
+		Handler:           mux,
 		ReadTimeout:       7 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		ReadHeaderTimeout: 2 * time.Second,
 	}
 
-	// graceful shutdown for API server
+	// Register graceful shutdown
 	server.RegisterOnShutdown(func() {
 		log.Println("🛑 Shutting down chat hub...")
 		hub.Stop()
 	})
 
-	// start API server
+	// Start server
 	go func() {
 		log.Printf("🚀 API server listening on %s", port)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -112,11 +120,12 @@ func main() {
 		}
 	}()
 
-	// wait for shutdown signals
+	// Wait for interrupt or SIGTERM
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	<-sigCh
 
+	// Begin graceful shutdown
 	log.Println("🛑 Shutdown signal received; shutting down gracefully...")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
